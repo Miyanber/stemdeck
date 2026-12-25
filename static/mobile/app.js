@@ -9,6 +9,8 @@ import { createChunkedAudioEngine } from "../js/chunkedAudioEngine.js";
 import { hasCompressedStems } from "../js/playbackStems.js";
 import { PITCH_MAX, PITCH_MIN, clampPitch } from "../js/pitchBus.js";
 import { createPlaybackContext } from "../js/audioContext.js";
+import { computeCountIn, createMetronome } from "../js/metronome.js";
+import { CLICK_SOUNDS, DEFAULT_CLICK_SOUND, normaliseClickSound } from "../js/clickSounds.js";
 // The strings this page added for online sources (#1089) go through the
 // shared tables; the rest of the page is still English-only.
 import { getLanguage, initI18n, t } from "../js/i18n.js";
@@ -48,6 +50,44 @@ let engineToken = 0; // guards against races when switching tracks mid-decode
 let engineReady = false; // true once the current engine has decodable stems
 let pendingPlay = false;
 
+// Click track / metronome (reused from desktop: ../js/metronome.js)
+const METRO_PREFS_KEY = "stemdeck:mobile:metronome";
+const SOUND_LABELS = {
+  classic: "Classic",
+  woodblock: "Woodblock",
+  rimshot: "Rimshot",
+  soft: "Soft",
+  cowbell: "Cowbell",
+};
+const ACCENT_OPTIONS = [-1, 0, 2, 3, 4, 5, 6, 7];
+let metronome = null;
+let metroGrid = null; // { beats, bars, bpm, confidence } | null
+let metroUnavailableReason = "";
+let countInGen = 0;
+
+function loadMetroPrefs() {
+  try {
+    const raw = localStorage.getItem(METRO_PREFS_KEY);
+    if (!raw) return {};
+    const p = JSON.parse(raw);
+    return p && typeof p === "object" ? p : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveMetroPrefs() {
+  try {
+    localStorage.setItem(METRO_PREFS_KEY, JSON.stringify({
+      enabled: state.metro.enabled,
+      volume: state.metro.volume,
+      sound: state.metro.sound,
+      beatsPerBar: state.metro.beatsPerBar,
+      countInBars: state.metro.countInBars,
+    }));
+  } catch { /* ignore storage errors (e.g. private browsing) */ }
+}
+
 // Shared AudioContext, created + resumed inside a user gesture (mobile/iOS
 // won't start audio otherwise). Once running it stays running, so later
 // programmatic play() calls work even outside a gesture.
@@ -78,7 +118,11 @@ const ICON = {
   tabLib: '<svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>',
   tabMix: '<svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 8h16M4 16h16"/><circle cx="9" cy="8" r="2.4" fill="currentColor" stroke="none"/><circle cx="15" cy="16" r="2.4" fill="currentColor" stroke="none"/></svg>',
   tabExt: '<svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.6"/><circle cx="6" cy="18" r="2.6"/><path d="M20 4L8.5 15.5M14 14.5L20 20M8.5 8.5L11.5 11.5"/></svg>',
+  metronome: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M6 20L10.2 4h3.6L18 20H6z"/><path d="M12 16l5-9"/><circle cx="15" cy="10.5" r="1.4" fill="currentColor" stroke="none"/></svg>',
+  chevSm: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>',
 };
+
+const _savedMetro = loadMetroPrefs();
 
 const state = {
   tab: "mixer",
@@ -90,6 +134,15 @@ const state = {
   solo: {},
   speed: 1.0,
   pitch: 0, // global transpose in semitones, -6..+6
+  metro: {
+    enabled: typeof _savedMetro.enabled === "boolean" ? _savedMetro.enabled : false,
+    volume: typeof _savedMetro.volume === "number" ? Math.max(0, Math.min(1, _savedMetro.volume)) : 0.6,
+    multiplier: 1, // 0.5 | 1 | 2 (reset per track)
+    sound: normaliseClickSound(_savedMetro.sound),
+    beatsPerBar: typeof _savedMetro.beatsPerBar === "number" ? _savedMetro.beatsPerBar : -1,
+    countInBars: [0, 1, 2].includes(_savedMetro.countInBars) ? _savedMetro.countInBars : 0,
+    expanded: false,
+  },
   selected: { vocals: true, drums: true, bass: true, guitar: true, piano: true, other: true },
   quality: "High",
   filter: "All",
@@ -163,6 +216,97 @@ function applyMix() {
   for (const l of lanes()) engine.setGain(l.name, effectiveGain(l.name));
 }
 
+// ─── Metronome / click track helpers ───
+function cancelCountIn() {
+  countInGen++;
+  metronome?.cancelCountIn?.();
+}
+
+function destroyMetronome() {
+  cancelCountIn();
+  if (metronome) {
+    metronome.destroy();
+    metronome = null;
+  }
+}
+
+function barPositionFor(bars, i) {
+  if (!bars || !bars.length) return null;
+  let mark = null;
+  for (const b of bars) {
+    if (b.beat <= i) mark = b;
+    else break;
+  }
+  if (!mark || !Number.isInteger(mark.beats_per_bar) || mark.beats_per_bar < 1) return null;
+  return [(i - mark.beat) % mark.beats_per_bar, mark.beats_per_bar];
+}
+
+function applyMetroAccent() {
+  if (!metronome) return;
+  const bars = Array.isArray(metroGrid?.bars) ? metroGrid.bars : [];
+  if (state.metro.beatsPerBar < 0 && bars.length > 0) {
+    metronome.setBarPositionFn((i) => barPositionFor(bars, i));
+    metronome.setDownbeatFn((i) => {
+      const pos = barPositionFor(bars, i);
+      return pos ? pos[0] === 0 : false;
+    });
+  } else {
+    metronome.setBarPositionFn(null);
+    metronome.setDownbeatFn(null);
+    metronome.setBeatsPerBar(Math.max(0, state.metro.beatsPerBar));
+  }
+}
+
+function initTrackMetronome(grid) {
+  destroyMetronome();
+  const beats = Array.isArray(grid?.beats) ? grid.beats : [];
+  if (!engine || !beats.length) return;
+  metronome = createMetronome(engine, beats, {
+    volume: state.metro.volume,
+    beatsPerBar: Math.max(0, state.metro.beatsPerBar),
+    sound: state.metro.sound,
+  });
+  if (!metronome) {
+    metroUnavailableReason = "Metronome unavailable on this audio path";
+    return;
+  }
+  applyMetroAccent();
+  metronome.setMultiplier(state.metro.multiplier);
+  if (state.metro.enabled) metronome.setEnabled(true);
+}
+
+function startPlayback() {
+  if (!engine) return;
+  const countBars = state.metro.countInBars;
+  if (countBars > 0 && engine.supportsCountIn && metronome && metroGrid?.beats?.length) {
+    const rawPos = engine.getCurrentTime?.() ?? (state.progress * curDuration());
+    const dur = curDuration();
+    const startPos = dur > 0 && rawPos >= dur ? 0 : rawPos;
+    const { leadIn, clicks } = computeCountIn(metroGrid.beats, metroGrid.bars, {
+      countBars,
+      multiplier: metronome.getMultiplier?.() ?? state.metro.multiplier,
+      accentMode: state.metro.beatsPerBar,
+      start: startPos,
+    });
+    if (leadIn > 0 && clicks.length) {
+      const sourceClicks = clicks.map((c) => ({
+        time: startPos - leadIn + c.offset,
+        level: c.level,
+        accent: c.accent,
+      }));
+      const gen = ++countInGen;
+      const clickTrack = metronome;
+      const result = engine.play(leadIn);
+      Promise.resolve(result).then((started) => {
+        if (!started || gen !== countInGen) return;
+        clickTrack.playCountIn(sourceClicks);
+      });
+      return;
+    }
+  }
+  engine.play();
+}
+
 function cap(s) {
   return s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
 }
@@ -231,12 +375,24 @@ async function openTrack(card, { autoplay = false } = {}) {
   state.progress = 0;
   state.speed = 1.0;
   state.pitch = 0;
+  state.metro.multiplier = 1;
+  destroyMetronome();
+  metroGrid = null;
+  metroUnavailableReason = "";
   render();
 
   if (engine) { engine.destroy(); engine = null; engineTrackId = null; }
   engineReady = false;
   const token = ++engineToken;
   pendingPlay = autoplay;
+
+  const beatsPromise = fetch(`/api/jobs/${card.id}/beats`, { cache: "no-store" })
+    .then(async (r) => {
+      if (r.ok) return { grid: await r.json(), reason: "" };
+      if (r.status === 404) return { grid: null, reason: "No beat grid for this track" };
+      return { grid: null, reason: "Couldn't load beat grid" };
+    })
+    .catch(() => ({ grid: null, reason: "Couldn't load beat grid" }));
 
   let detail;
   try {
@@ -299,7 +455,7 @@ async function openTrack(card, { autoplay = false } = {}) {
   engineTrackId = card.id;
   render();
 
-  const ok = await engine.ready;
+  const [ok, beatsRes] = await Promise.all([engine.ready, beatsPromise]);
   if (token !== engineToken) return;
   if (!ok) {
     state.current.error = "Couldn't load this track's audio.";
@@ -310,8 +466,11 @@ async function openTrack(card, { autoplay = false } = {}) {
   }
   engineReady = true;
   applyMix();
+  metroGrid = beatsRes?.grid && Array.isArray(beatsRes.grid.beats) && beatsRes.grid.beats.length ? beatsRes.grid : null;
+  metroUnavailableReason = metroGrid ? "" : (beatsRes?.reason || "No beat grid for this track");
+  if (metroGrid) initTrackMetronome(metroGrid);
   render();
-  if (pendingPlay) { pendingPlay = false; engine.play(); state.playing = engine.isPlaying(); render(); }
+  if (pendingPlay) { pendingPlay = false; startPlayback(); state.playing = engine.isPlaying(); render(); }
 }
 
 function prevTrack() {
@@ -341,14 +500,19 @@ function togglePlay() {
     pendingPlay = true;
     return;
   }
-  if (engine.isPlaying()) engine.pause();
-  else engine.play();
+  if (engine.isPlaying()) {
+    cancelCountIn();
+    engine.pause();
+  } else {
+    startPlayback();
+  }
   state.playing = engine.isPlaying();
   render();
 }
 
 function seekToFraction(frac) {
   if (!engine) return;
+  cancelCountIn();
   engine.seek(Math.max(0, Math.min(1, frac)) * curDuration());
 }
 
@@ -491,6 +655,95 @@ function keyRow() {
       </div>`;
 }
 
+function metronomeSection() {
+  const ready = engineReady && engineTrackId === state.current?.id;
+  const available = ready && !!metronome;
+  const m = state.metro;
+  const reason = !state.current
+    ? "Pick a track to use the metronome"
+    : !ready
+      ? "Preparing audio…"
+      : (metroUnavailableReason || "No beat grid for this track");
+  const titleAttr = available ? "" : ` title="${esc(reason)}"`;
+  const dis = available ? "" : " disabled";
+
+  const multBtn = (val, label) => {
+    const on = available && m.multiplier === val;
+    return `<button class="metro-mult-btn${on ? " on" : ""}" data-action="metro-mult" data-mult="${val}" aria-pressed="${on}"${dis}>${label}</button>`;
+  };
+
+  const volPct = Math.round(m.volume * 100);
+  const showVol = available && (m.enabled || m.expanded);
+  const volRow = showVol
+    ? `<div class="speed-row metro-vol-row">
+        <span class="speed-row-label metro-sub-label">Vol</span>
+        <input type="range" class="speed-slider" data-metro-vol min="0" max="1" step="0.01" value="${m.volume}" aria-label="Metronome volume">
+        <span class="speed-row-val" data-metro-vol-val>${volPct}%</span>
+      </div>`
+    : "";
+
+  let drawer = "";
+  if (available && m.expanded) {
+    const effBpm = metronome?.getEffectiveBpm?.();
+    const bpmText = Number.isFinite(effBpm) ? `${effBpm.toFixed(1)} BPM` : "";
+    const hasBars = Array.isArray(metroGrid?.bars) && metroGrid.bars.length > 0;
+    const soundBtns = CLICK_SOUNDS.presets.map((p) => {
+      const on = m.sound === p.id;
+      const lbl = SOUND_LABELS[p.id] || cap(p.id);
+      return `<button class="metro-chip${on ? " on" : ""}" data-action="metro-sound" data-sound="${esc(p.id)}" aria-pressed="${on}">${esc(lbl)}</button>`;
+    }).join("");
+
+    const accentBtns = ACCENT_OPTIONS.map((v) => {
+      const label = v === -1 ? "Auto" : v === 0 ? "Off" : String(v);
+      const disabledOpt = v === -1 && !hasBars;
+      const effectiveVal = m.beatsPerBar === -1 && !hasBars ? 0 : m.beatsPerBar;
+      const on = effectiveVal === v && !disabledOpt;
+      return `<button class="metro-chip${on ? " on" : ""}" data-action="metro-accent" data-accent="${v}" aria-pressed="${on}"${disabledOpt ? " disabled" : ""}>${label}</button>`;
+    }).join("");
+
+    const countInBtns = [
+      [0, "Off"],
+      [1, "1 bar"],
+      [2, "2 bars"],
+    ].map(([v, label]) => {
+      const on = m.countInBars === v;
+      return `<button class="${on ? "on" : ""}" data-action="metro-countin" data-countin="${v}" aria-pressed="${on}">${label}</button>`;
+    }).join("");
+
+    drawer = `<div class="metro-drawer">
+      <div class="metro-drawer-head">
+        <span class="metro-drawer-title">METRONOME</span>
+        ${bpmText ? `<span class="metro-bpm">${esc(bpmText)}</span>` : ""}
+      </div>
+      <div class="metro-field">
+        <span class="metro-field-label">Sound</span>
+        <div class="metro-chips">${soundBtns}</div>
+      </div>
+      <div class="metro-field">
+        <span class="metro-field-label">Accent</span>
+        <div class="metro-chips">${accentBtns}</div>
+      </div>
+      <div class="metro-field">
+        <span class="metro-field-label">Count-in</span>
+        <div class="segmented sm metro-countin">${countInBtns}</div>
+      </div>
+    </div>`;
+  }
+
+  return `<div class="metro-wrap">
+    <div class="speed-row metro-row"${titleAttr}>
+      <span class="speed-row-label">Click</span>
+      <button class="metro-toggle${available && m.enabled ? " on" : ""}" data-action="metro-toggle" aria-pressed="${available && m.enabled}"${dis}>${ICON.metronome}<span>${available && m.enabled ? "On" : "Off"}</span></button>
+      <div class="metro-mults" role="group" aria-label="Click rate">
+        ${multBtn(0.5, "½×")}${multBtn(1, "1×")}${multBtn(2, "2×")}
+      </div>
+      <button class="metro-expand${available && m.expanded ? " open" : ""}" data-action="metro-expand" aria-expanded="${available && m.expanded}" aria-label="Metronome settings"${dis}>${ICON.chevSm}</button>
+    </div>
+    ${volRow}
+    ${drawer}
+  </div>`;
+}
+
 function mixerScreen() {
   const c = state.current || { title: "No track selected", sub: "Pick one from your Library", initial: "♪", gradient: DEFAULT_GRADIENT, stemCount: 0 };
   const sourceTag = c.sub || "—";
@@ -532,6 +785,7 @@ function mixerScreen() {
         <span class="speed-row-val">${state.speed % 1 === 0 ? state.speed.toFixed(1) : state.speed}x</span>
       </div>
       ${keyRow()}
+      ${metronomeSection()}
       ${preparing ? '<div class="mx-prep">Preparing audio…</div>' : ""}
       <div class="segmented">
         <button class="${state.mixerView === "stems" ? "on" : ""}" data-action="mixview" data-view="stems">Stems</button>
@@ -918,6 +1172,8 @@ async function deleteTrack(id) {
   state.tracks = state.tracks.filter((t) => t.id !== id);
   if (!state.tracks.length) state.libState = "empty";
   if (state.current?.id === id) {
+    destroyMetronome();
+    metroGrid = null;
     if (engine) { engine.destroy(); engine = null; engineTrackId = null; engineReady = false; }
     state.current = null;
     state.playing = false;
@@ -965,6 +1221,20 @@ function wireFaders() {
       const valEl = speedSlider.parentElement?.querySelector(".speed-row-val");
       if (valEl) valEl.textContent = `${rate % 1 === 0 ? rate.toFixed(1) : rate}x`;
       if (engine) engine.setPlaybackRate(rate);
+    });
+  }
+
+  const metroVolSlider = app.querySelector("[data-metro-vol]");
+  if (metroVolSlider) {
+    metroVolSlider.addEventListener("input", () => {
+      const v = Math.max(0, Math.min(1, parseFloat(metroVolSlider.value)));
+      state.metro.volume = v;
+      const valEl = app.querySelector("[data-metro-vol-val]");
+      if (valEl) valEl.textContent = `${Math.round(v * 100)}%`;
+      metronome?.setVolume(v);
+    });
+    metroVolSlider.addEventListener("change", () => {
+      saveMetroPrefs();
     });
   }
 
@@ -1057,6 +1327,46 @@ app.addEventListener("click", (e) => {
       state.solo[t.dataset.id] = !state.solo[t.dataset.id];
       applyMix();
       break;
+    case "metro-toggle":
+      if (!metronome) return;
+      state.metro.enabled = !state.metro.enabled;
+      metronome.setEnabled(state.metro.enabled);
+      saveMetroPrefs();
+      break;
+    case "metro-mult": {
+      if (!metronome) return;
+      const mult = Number(t.dataset.mult);
+      if (mult !== 0.5 && mult !== 1 && mult !== 2) return;
+      state.metro.multiplier = mult;
+      metronome.setMultiplier(mult);
+      break;
+    }
+    case "metro-expand":
+      if (!metronome) return;
+      state.metro.expanded = !state.metro.expanded;
+      break;
+    case "metro-sound": {
+      const next = normaliseClickSound(t.dataset.sound);
+      state.metro.sound = next;
+      metronome?.setSound(next);
+      saveMetroPrefs();
+      break;
+    }
+    case "metro-accent": {
+      const next = parseInt(t.dataset.accent, 10);
+      if (!Number.isFinite(next)) return;
+      state.metro.beatsPerBar = next;
+      applyMetroAccent();
+      saveMetroPrefs();
+      break;
+    }
+    case "metro-countin": {
+      const next = parseInt(t.dataset.countin, 10);
+      if (![0, 1, 2].includes(next)) return;
+      state.metro.countInBars = next;
+      saveMetroPrefs();
+      break;
+    }
     case "chip":
       state.selected[t.dataset.id] = !state.selected[t.dataset.id];
       // Vocals switched on from its own chip has not been told which of the
